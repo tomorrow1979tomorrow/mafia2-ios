@@ -1,3 +1,4 @@
+
 name: Build Mafia II iOS IPA
 
 on:
@@ -5,6 +6,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: mafia2-ios-build-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build-ios:
@@ -15,43 +20,43 @@ jobs:
       # =====================================================
       # STEP 0: CHECKOUT AND VALIDATE REPOSITORY SCRIPTS
       # =====================================================
-
       - name: Check out repository
         uses: actions/checkout@v7.0.1
 
-      - name: Verify Ghidra exporter and build scripts
+      - name: Verify repository build scripts
         shell: bash
         run: |
           set -euo pipefail
 
-          echo "Checking required project files..."
+          required_files=(
+            tools/ghidra/ExportFunctions.java
+            apple/export-functions.sh
+            apple/prepare-game.sh
+            apple/build-deps.sh
+            apple/make-ipa.sh
+          )
 
-          test -s tools/ghidra/ExportFunctions.java
-          test -s apple/export-functions.sh
-          test -s apple/prepare-game.sh
+          for file in "${required_files[@]}"; do
+            if [[ ! -s "$file" ]]; then
+              echo "ERROR: Required project file is missing or empty: $file"
+              exit 1
+            fi
+          done
 
           grep -Fq 'GHIDRA_MAX_PARALLEL' apple/export-functions.sh
           grep -Fq 'GHIDRA_EXE_MEMORY' apple/export-functions.sh
           grep -Fq 'GHIDRA_DLL_MEMORY' apple/export-functions.sh
           grep -Fq '[HEARTBEAT]' apple/export-functions.sh
 
-          echo "Ghidra exporter exists."
-          echo "Live heartbeat logging is configured."
-          echo "Memory and concurrency settings are supported."
-          echo "Repository preflight successful."
+          echo "Repository scripts and Ghidra controls verified."
 
       # =====================================================
-      # SET UP PYTHON
+      # STEP 1: SET UP TOOLCHAINS
       # =====================================================
-
       - name: Set up Python
         uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.13'
-
-      # =====================================================
-      # SET UP JAVA
-      # =====================================================
 
       - name: Set up Java for Ghidra
         uses: actions/setup-java@v6.2.0
@@ -60,9 +65,8 @@ jobs:
           java-version: '25'
 
       # =====================================================
-      # STEP 1: EXTRACT AND VALIDATE GAME FILES
+      # STEP 2: EXTRACT AND VALIDATE GAME FILES
       # =====================================================
-
       - name: Extract and validate Mafia II build archive
         shell: bash
         run: |
@@ -70,35 +74,35 @@ jobs:
 
           ARCHIVE="$GITHUB_WORKSPACE/mafia2-ios-build-input.zip"
           INPUT_ROOT="$RUNNER_TEMP/mafia2-ios-build-input"
+          EXPECTED_EXE_SHA256="16c79a3be483e582719e43d7b451e887e89414be81ca7ecfc0536dd8185e6c2f"
 
-          if [[ ! -f "$ARCHIVE" ]]; then
-            echo "ERROR: mafia2-ios-build-input.zip is missing."
+          if [[ ! -s "$ARCHIVE" ]]; then
+            echo "ERROR: mafia2-ios-build-input.zip is missing or empty."
             exit 1
           fi
 
           rm -rf "$INPUT_ROOT"
           mkdir -p "$INPUT_ROOT"
 
+          # Normalize Windows ZIP separators and reject path traversal/symlink entries.
           python3 - "$ARCHIVE" "$INPUT_ROOT" <<'PY'
           import shutil
+          import stat
           import sys
           import zipfile
           from pathlib import Path
 
           archive = Path(sys.argv[1])
           root = Path(sys.argv[2]).resolve()
-
           root.mkdir(parents=True, exist_ok=True)
 
           with zipfile.ZipFile(archive) as zf:
               for item in zf.infolist():
-
                   name = item.filename.replace("\\", "/")
-
                   if not name or name in (".", "./"):
                       continue
 
-                  is_directory = name.endswith("/")
+                  is_directory = item.is_dir() or name.endswith("/")
                   name = name.rstrip("/")
                   parts = name.split("/")
 
@@ -108,41 +112,34 @@ jobs:
                       or any(part in ("", ".", "..") for part in parts)
                       or ":" in parts[0]
                   ):
-                      raise SystemExit(
-                          f"Unsafe ZIP entry: {item.filename!r}"
-                      )
+                      raise SystemExit(f"Unsafe ZIP entry: {item.filename!r}")
+
+                  # ZIP Unix mode bits: reject symbolic links rather than following them.
+                  mode = (item.external_attr >> 16) & 0xFFFF
+                  if stat.S_ISLNK(mode):
+                      raise SystemExit(f"Symbolic link in ZIP is not allowed: {item.filename!r}")
 
                   destination = root.joinpath(*parts)
-
                   if not destination.resolve().is_relative_to(root):
-                      raise SystemExit(
-                          f"ZIP entry escapes output folder: {item.filename!r}"
-                      )
+                      raise SystemExit(f"ZIP entry escapes output folder: {item.filename!r}")
 
-                  if is_directory or item.is_dir():
-                      destination.mkdir(
-                          parents=True,
-                          exist_ok=True
-                      )
+                  if is_directory:
+                      destination.mkdir(parents=True, exist_ok=True)
                       continue
 
-                  destination.parent.mkdir(
-                      parents=True,
-                      exist_ok=True
-                  )
-
-                  with zf.open(item) as source:
-                      with destination.open("wb") as target:
-                          shutil.copyfileobj(source, target)
+                  destination.parent.mkdir(parents=True, exist_ok=True)
+                  with zf.open(item) as source, destination.open("wb") as target:
+                      shutil.copyfileobj(source, target)
 
           print("ZIP extracted successfully.")
           PY
 
           GAME_DIR="$INPUT_ROOT/game"
           PHYSX_DIR="$INPUT_ROOT/physx"
+          EXE="$GAME_DIR/pc/mafia2.exe"
 
-          if [[ ! -f "$GAME_DIR/pc/mafia2.exe" ]]; then
-            echo "ERROR: game/pc/mafia2.exe is missing."
+          if [[ ! -s "$EXE" ]]; then
+            echo "ERROR: game/pc/mafia2.exe is missing or empty."
             exit 1
           fi
 
@@ -151,7 +148,7 @@ jobs:
             exit 1
           fi
 
-          for f in \
+          for file in \
             PhysXCore_283.dll \
             NxCooking_283.dll \
             APEX_release.dll \
@@ -161,94 +158,84 @@ jobs:
             APEX_IOFX.dll \
             APEX_Particles.dll
           do
-            if [[ ! -f "$PHYSX_DIR/$f" ]]; then
-              echo "ERROR: Missing DLL: $f"
+            if [[ ! -s "$PHYSX_DIR/$file" ]]; then
+              echo "ERROR: Missing or empty PhysX/APEX DLL: $file"
               exit 1
             fi
           done
+
+          ACTUAL_EXE_SHA256="$(shasum -a 256 "$EXE" | awk '{print $1}')"
+          echo "Executable SHA256: $ACTUAL_EXE_SHA256"
+          if [[ "$ACTUAL_EXE_SHA256" != "$EXPECTED_EXE_SHA256" ]]; then
+            echo "ERROR: mafia2.exe SHA256 does not match the supported GOG Galaxy build."
+            echo "Expected: $EXPECTED_EXE_SHA256"
+            echo "Actual:   $ACTUAL_EXE_SHA256"
+            exit 1
+          fi
 
           echo "MAFIA2RE_GAME=$GAME_DIR" >> "$GITHUB_ENV"
           echo "MAFIA2RE_PHYSX=$PHYSX_DIR" >> "$GITHUB_ENV"
 
           echo "SUCCESS: Game files verified."
-          echo "Executable SHA256:"
-
-          shasum -a 256 "$GAME_DIR/pc/mafia2.exe"
-
           echo "Archive size:"
           du -sh "$ARCHIVE"
-
           echo "All 8 PhysX/APEX DLL files found."
 
       # =====================================================
-      # STEP 2: PREPARE BUILD ENVIRONMENT
+      # STEP 3: USE ONE CANONICAL DATA DIRECTORY
+      # IMPORTANT: The native Makefile and Xcode config in the
+      # supplied build log resolve dependencies under $HOME.
       # =====================================================
-
-      - name: Set up build data directory
+      - name: Set up canonical build data directory
         shell: bash
         run: |
           set -euo pipefail
 
-          DATA="$RUNNER_TEMP/mafia2-re-data"
-
-          mkdir -p "$DATA/tools"
+          DATA="$HOME/mafia2-re-data"
+          rm -rf "$DATA"
+          mkdir -p "$DATA/tools" "$GITHUB_WORKSPACE/build/ghidra"
 
           echo "MAFIA2RE_DATA=$DATA" >> "$GITHUB_ENV"
           echo "GHIDRA_HOME=$DATA/tools/ghidra_12.2_PUBLIC" >> "$GITHUB_ENV"
 
-          echo "Build data directory: $DATA"
+          echo "Canonical build data directory: $DATA"
+          echo "HOME: $HOME"
+          test "$DATA" = "$HOME/mafia2-re-data"
 
       # =====================================================
-      # STEP 3: DOWNLOAD GHIDRA
+      # STEP 4: DOWNLOAD GHIDRA
       # =====================================================
-
       - name: Download and verify Ghidra 12.2
         shell: bash
         run: |
           set -euo pipefail
 
-          DATA="$MAFIA2RE_DATA"
-
           ZIP="$RUNNER_TEMP/ghidra_12.2_PUBLIC_20261016.zip"
-
           URL="https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.2_build/ghidra_12.2_PUBLIC_20261016.zip"
-
           EXPECTED_SHA256="2c2cd776db3c1f6a097ba418922378ac3649cadd5e844a6f5f088ae628a7be67"
 
           echo "Downloading Ghidra 12.2..."
-
-          curl \
-            --fail \
-            --location \
-            --retry 3 \
-            --output "$ZIP" \
-            "$URL"
+          curl --fail --location --retry 3 --output "$ZIP" "$URL"
 
           echo "Checking Ghidra SHA256..."
-
           echo "$EXPECTED_SHA256  $ZIP" | shasum -a 256 --check
 
           echo "Extracting Ghidra..."
-
-          unzip -q "$ZIP" -d "$DATA/tools"
+          unzip -q "$ZIP" -d "$MAFIA2RE_DATA/tools"
 
           test -x "$GHIDRA_HOME/support/analyzeHeadless"
-
           java -version
-
           echo "Ghidra installation verified."
 
       # =====================================================
-      # STEP 4: BUILD GHIDRA NATIVE DECOMPILER
+      # STEP 5: BUILD GHIDRA NATIVE DECOMPILER
       # =====================================================
-
       - name: Build Ghidra native decompiler for Intel macOS
         shell: bash
         run: |
           set -euo pipefail
 
           CPP="$GHIDRA_HOME/Ghidra/Features/Decompiler/src/decompile/cpp"
-
           NATIVE="$GHIDRA_HOME/Ghidra/Features/Decompiler/os/mac_x86_64"
 
           echo "Building Ghidra native decompiler..."
@@ -264,63 +251,86 @@ jobs:
             ADDITIONAL_FLAGS="-w"
 
           mkdir -p "$NATIVE"
-
           install -m 755 "$CPP/ghidra_opt" "$NATIVE/decompile"
-
           install -m 755 "$CPP/sleigh_opt" "$NATIVE/sleigh"
-
-          echo "Checking native executables..."
 
           file "$NATIVE/decompile"
           file "$NATIVE/sleigh"
-
           echo "Ghidra native tools ready."
 
       # =====================================================
-      # STEP 5: BUILD SDL2 / DXVK / MOLTENVK
+      # STEP 6: BUILD SDL2 / DXVK / MOLTENVK
       # =====================================================
-
       - name: Build SDL2, DXVK and MoltenVK dependencies for iOS
         shell: bash
         run: |
           set -euo pipefail
 
+          mkdir -p build
           echo "Building iOS dependencies..."
+          echo "MAFIA2RE_DATA=$MAFIA2RE_DATA"
 
-          sh apple/build-deps.sh ios
+          sh apple/build-deps.sh ios 2>&1 | tee build/build-deps.log
 
+          echo "Checking the exact SDL2 paths used by the native Makefile..."
+          SDL_INCLUDE="$HOME/mafia2-re-data/ios/include"
+          SDL_HEADER="$SDL_INCLUDE/SDL2/SDL.h"
+          SDL_LIBRARY="$HOME/mafia2-re-data/ios/lib/libSDL2.a"
+
+          echo "SDL include directory: $SDL_INCLUDE"
+          echo "SDL header: $SDL_HEADER"
+          echo "SDL static library: $SDL_LIBRARY"
+
+          if [[ ! -s "$SDL_HEADER" ]]; then
+            echo "ERROR: SDL2 header missing at the include path used by the Makefile."
+            echo "SDL2-related files found under $MAFIA2RE_DATA/ios:"
+            find "$MAFIA2RE_DATA/ios" -maxdepth 6 \
+              \( -name 'SDL.h' -o -name 'libSDL2.a' \) -print || true
+            exit 1
+          fi
+
+          if [[ ! -s "$SDL_LIBRARY" ]]; then
+            echo "ERROR: SDL2 static library missing: $SDL_LIBRARY"
+            find "$MAFIA2RE_DATA/ios" -maxdepth 6 \
+              -name 'libSDL2.a' -print || true
+            exit 1
+          fi
+
+          echo "SDL2 header and static library are present at the Makefile paths."
           echo "Apple dependencies prepared."
 
       # =====================================================
-      # STEP 6: CONFIGURE GHIDRA RESOURCES
+      # STEP 7: CONFIGURE GHIDRA RESOURCE LIMITS
       # =====================================================
-
       - name: Configure Ghidra resource limits
         shell: bash
         run: |
           set -euo pipefail
 
-          echo "GHIDRA_MAX_PARALLEL=1" >> "$GITHUB_ENV"
-          echo "GHIDRA_EXE_MEMORY=8G" >> "$GITHUB_ENV"
-          echo "GHIDRA_DLL_MEMORY=3G" >> "$GITHUB_ENV"
+          {
+            echo "GHIDRA_MAX_PARALLEL=1"
+            echo "GHIDRA_EXE_MEMORY=8G"
+            echo "GHIDRA_DLL_MEMORY=3G"
+          } >> "$GITHUB_ENV"
 
           echo "Ghidra maximum parallel jobs: 1"
           echo "Mafia II EXE memory limit: 8G"
           echo "PhysX/APEX DLL memory limit: 3G"
 
       # =====================================================
-      # STEP 7: RECOMPILE MAFIA II
+      # STEP 8: RECOMPILE MAFIA II AND BUILD NATIVE LIBRARIES
       # =====================================================
-
       - name: Recompile Mafia II and build iOS native libraries
         shell: bash
         run: |
           set -euo pipefail
 
           mkdir -p build/ghidra
-
           echo "Starting Mafia II analysis and recompilation..."
-          echo "Start time: $(date)"
+          echo "MAFIA2RE_DATA=$MAFIA2RE_DATA"
+          echo "GHIDRA_HOME=$GHIDRA_HOME"
+          echo "Expected SDL2 header: $MAFIA2RE_DATA/ios/include/SDL2/SDL.h"
+          echo "Start time: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 
           GHIDRA_HOME="$GHIDRA_HOME" \
           MAFIA2RE_DATA="$MAFIA2RE_DATA" \
@@ -330,43 +340,63 @@ jobs:
             ios \
             2>&1 | tee build/prepare-game.log
 
-          echo "Mafia II recompilation completed."
-          echo "Finish time: $(date)"
+          echo "Mafia II recompilation and native library build completed."
+          echo "Finish time: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 
       # =====================================================
-      # STEP 8: BUILD IOS IPA
+      # STEP 9: BUILD AND VALIDATE IOS IPA
       # =====================================================
-
       - name: Build unsigned iOS IPA
         shell: bash
         run: |
           set -euo pipefail
 
           mkdir -p build
-
           echo "Building Mafia II iOS application..."
-          echo "Start time: $(date)"
+          echo "Start time: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 
           M2_GAME_EXE="$MAFIA2RE_GAME/pc/mafia2.exe" \
           sh apple/make-ipa.sh \
             2>&1 | tee build/make-ipa.log
 
-          if [[ ! -s build/MafiaII.ipa ]]; then
-            echo "ERROR: MafiaII.ipa was not created."
+          IPA="$GITHUB_WORKSPACE/build/MafiaII.ipa"
+          if [[ ! -s "$IPA" ]]; then
+            echo "ERROR: Expected IPA was not created at $IPA"
+            echo "IPA files found under build/:"
+            find build -maxdepth 4 -iname '*.ipa' -print || true
             exit 1
           fi
 
-          echo "IPA successfully created."
+          echo "Checking IPA ZIP integrity..."
+          unzip -t "$IPA"
 
-          ls -lh build/MafiaII.ipa
+          python3 - "$IPA" <<'PY'
+          import sys
+          import zipfile
 
-          echo "Finish time: $(date)"
+          ipa = sys.argv[1]
+          with zipfile.ZipFile(ipa) as zf:
+              names = zf.namelist()
+              app_info = [
+                  name for name in names
+                  if name.startswith("Payload/")
+                  and name.endswith(".app/Info.plist")
+              ]
+              if not app_info:
+                  raise SystemExit("ERROR: IPA has no Payload/*.app/Info.plist")
+              print("IPA contains app bundle metadata:")
+              for name in app_info:
+                  print("  " + name)
+          PY
+
+          echo "IPA successfully created and ZIP structure validated."
+          ls -lh "$IPA"
+          echo "Finish time: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 
       # =====================================================
-      # STEP 9: COLLECT DIAGNOSTIC OUTPUTS
+      # STEP 10: COLLECT DIAGNOSTIC OUTPUTS
       # =====================================================
-
-      - name: List available diagnostic files
+      - name: List diagnostic files
         if: always()
         shell: bash
         run: |
@@ -376,30 +406,26 @@ jobs:
 
           for dir in build re/decomp; do
             if [[ -d "$dir" ]]; then
-              echo ""
               echo "Directory: $dir"
-              find "$dir" -type f -exec ls -lh {} \; || true
+              find "$dir" -type f \
+                \( -name '*.log' -o -name '*.csv' -o -name '*.txt' -o -name '*.ipa' \) \
+                -exec ls -lh {} \; || true
             fi
           done
 
-          echo ""
           echo "========================================"
 
       # =====================================================
-      # STEP 10: UPLOAD IPA AND ALL DIAGNOSTICS
+      # STEP 11: UPLOAD IPA AND DIAGNOSTICS EVEN ON FAILURE
       # =====================================================
-
       - name: Upload IPA and diagnostic logs
         if: always()
         uses: actions/upload-artifact@v6.0.0
         with:
           name: MafiaII-iOS-build
-
           path: |
             build/MafiaII.ipa
-            build/prepare-game.log
-            build/make-ipa.log
-            build/xcode-ipa.log
+            build/*.log
             build/ghidra/*.log
             build/ghidra/**/*.log
             build/recomp.log
@@ -408,7 +434,5 @@ jobs:
             re/decomp/**/*.csv
             re/decomp/*.txt
             re/decomp/**/*.txt
-
           if-no-files-found: warn
-
           retention-days: 7
