@@ -13,13 +13,46 @@ jobs:
     timeout-minutes: 360
 
     steps:
+      # =====================================================
+      # STEP 0: CHECKOUT AND VALIDATE REPOSITORY SCRIPTS
+      # =====================================================
+
       - name: Check out repository
         uses: actions/checkout@v7.0.1
+
+      - name: Verify Ghidra exporter and build scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Checking required project files..."
+
+          test -s tools/ghidra/ExportFunctions.java
+          test -s apple/export-functions.sh
+          test -s apple/prepare-game.sh
+
+          grep -Fq 'GHIDRA_MAX_PARALLEL' apple/export-functions.sh
+          grep -Fq 'GHIDRA_EXE_MEMORY' apple/export-functions.sh
+          grep -Fq 'GHIDRA_DLL_MEMORY' apple/export-functions.sh
+          grep -Fq '[HEARTBEAT]' apple/export-functions.sh
+
+          echo "Ghidra exporter exists."
+          echo "Live heartbeat logging is configured."
+          echo "Memory and concurrency settings are supported."
+          echo "Repository preflight successful."
+
+      # =====================================================
+      # SET UP PYTHON
+      # =====================================================
 
       - name: Set up Python
         uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.13'
+
+      # =====================================================
+      # SET UP JAVA
+      # =====================================================
 
       - name: Set up Java for Ghidra
         uses: actions/setup-java@v6.2.0
@@ -46,9 +79,6 @@ jobs:
 
           rm -rf "$INPUT_ROOT"
           mkdir -p "$INPUT_ROOT"
-
-          # Windows ZIP archives may contain backslashes.
-          # Normalize paths before extracting on macOS.
 
           python3 - "$ARCHIVE" "$INPUT_ROOT" <<'PY'
           import shutil
@@ -112,21 +142,15 @@ jobs:
           GAME_DIR="$INPUT_ROOT/game"
           PHYSX_DIR="$INPUT_ROOT/physx"
 
-          # Check Mafia II executable.
-
           if [[ ! -f "$GAME_DIR/pc/mafia2.exe" ]]; then
             echo "ERROR: game/pc/mafia2.exe is missing."
             exit 1
           fi
 
-          # Check game edit directory.
-
           if [[ ! -d "$GAME_DIR/edit" ]]; then
             echo "ERROR: game/edit directory is missing."
             exit 1
           fi
-
-          # Check all PhysX and APEX libraries.
 
           for f in \
             PhysXCore_283.dll \
@@ -172,6 +196,8 @@ jobs:
 
           echo "MAFIA2RE_DATA=$DATA" >> "$GITHUB_ENV"
           echo "GHIDRA_HOME=$DATA/tools/ghidra_12.2_PUBLIC" >> "$GITHUB_ENV"
+
+          echo "Build data directory: $DATA"
 
       # =====================================================
       # STEP 3: DOWNLOAD GHIDRA
@@ -228,9 +254,6 @@ jobs:
 
           echo "Building Ghidra native decompiler..."
 
-          # Ghidra 12.2 does not ship macOS native binaries.
-          # Build the required Intel binaries from source.
-
           make -C "$CPP" -j2 ghidra_opt \
             ARCH_TYPE="-arch x86_64" \
             OSDIR=mac_x86_64 \
@@ -270,44 +293,21 @@ jobs:
           echo "Apple dependencies prepared."
 
       # =====================================================
-      # STEP 6: OPTIMIZE GHIDRA MEMORY USAGE
+      # STEP 6: CONFIGURE GHIDRA RESOURCES
       # =====================================================
 
-      - name: Limit Ghidra concurrency for runner memory
+      - name: Configure Ghidra resource limits
         shell: bash
         run: |
           set -euo pipefail
 
-          python3 - <<'PY'
-          from pathlib import Path
+          echo "GHIDRA_MAX_PARALLEL=1" >> "$GITHUB_ENV"
+          echo "GHIDRA_EXE_MEMORY=8G" >> "$GITHUB_ENV"
+          echo "GHIDRA_DLL_MEMORY=3G" >> "$GITHUB_ENV"
 
-          path = Path("apple/export-functions.sh")
-
-          text = path.read_text()
-
-          old_limit = 'while [ "$(jobs -p | wc -l)" -ge 4 ]; do sleep 2; done'
-
-          new_limit = 'while [ "$(jobs -p | wc -l)" -ge 1 ]; do sleep 2; done'
-
-          old_exe = 'one "$GAME/pc/mafia2.exe" re/decomp/functions.csv 10G &'
-
-          new_exe = 'one "$GAME/pc/mafia2.exe" re/decomp/functions.csv 8G &'
-
-          if old_limit not in text or old_exe not in text:
-              raise SystemExit(
-                  "ERROR: Upstream Ghidra export script changed. "
-                  "The expected memory settings were not found."
-              )
-
-          text = text.replace(old_limit, new_limit, 1)
-
-          text = text.replace(old_exe, new_exe, 1)
-
-          path.write_text(text)
-
-          print("Ghidra concurrency limited to one process at a time.")
-          print("Main EXE memory limit set to 8G.")
-          PY
+          echo "Ghidra maximum parallel jobs: 1"
+          echo "Mafia II EXE memory limit: 8G"
+          echo "PhysX/APEX DLL memory limit: 3G"
 
       # =====================================================
       # STEP 7: RECOMPILE MAFIA II
@@ -318,9 +318,10 @@ jobs:
         run: |
           set -euo pipefail
 
-          mkdir -p build
+          mkdir -p build/ghidra
 
           echo "Starting Mafia II analysis and recompilation..."
+          echo "Start time: $(date)"
 
           GHIDRA_HOME="$GHIDRA_HOME" \
           MAFIA2RE_DATA="$MAFIA2RE_DATA" \
@@ -331,6 +332,7 @@ jobs:
             2>&1 | tee build/prepare-game.log
 
           echo "Mafia II recompilation completed."
+          echo "Finish time: $(date)"
 
       # =====================================================
       # STEP 8: BUILD IOS IPA
@@ -344,6 +346,7 @@ jobs:
           mkdir -p build
 
           echo "Building Mafia II iOS application..."
+          echo "Start time: $(date)"
 
           M2_GAME_EXE="$MAFIA2RE_GAME/pc/mafia2.exe" \
           sh apple/make-ipa.sh \
@@ -358,14 +361,38 @@ jobs:
 
           ls -lh build/MafiaII.ipa
 
+          echo "Finish time: $(date)"
+
       # =====================================================
-      # STEP 9: UPLOAD IPA AND DIAGNOSTICS
+      # STEP 9: COLLECT DIAGNOSTIC OUTPUTS
+      # =====================================================
+
+      - name: List available diagnostic files
+        if: always()
+        shell: bash
+        run: |
+          echo "========================================"
+          echo "DIAGNOSTIC FILE INVENTORY"
+          echo "========================================"
+
+          for dir in build re/decomp; do
+            if [[ -d "$dir" ]]; then
+              echo ""
+              echo "Directory: $dir"
+              find "$dir" -type f -exec ls -lh {} \; || true
+            fi
+          done
+
+          echo ""
+          echo "========================================"
+
+      # =====================================================
+      # STEP 10: UPLOAD IPA AND ALL DIAGNOSTICS
       # =====================================================
 
       - name: Upload IPA and diagnostic logs
         if: always()
         uses: actions/upload-artifact@v6.0.0
-
         with:
           name: MafiaII-iOS-build
 
@@ -375,9 +402,14 @@ jobs:
             build/make-ipa.log
             build/xcode-ipa.log
             build/ghidra/*.log
+            build/ghidra/**/*.log
             build/recomp.log
             build/recomp_*.log
+            re/decomp/*.csv
+            re/decomp/**/*.csv
+            re/decomp/*.txt
+            re/decomp/**/*.txt
 
-          if-no-files-found: ignore
+          if-no-files-found: warn
 
           retention-days: 7
