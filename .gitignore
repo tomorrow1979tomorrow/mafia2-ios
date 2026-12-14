@@ -2,7 +2,7 @@
 *.package
 *.exe
 *.dll
-ghidra/
+/ghidra/
 build/
 re/decomp/
 __pycache__/
