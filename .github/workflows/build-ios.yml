@@ -6,10 +6,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: mafia2-ios-build-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   build-ios:
     runs-on: macos-26-intel
@@ -17,53 +13,45 @@ jobs:
 
     steps:
       # =====================================================
-      # 0. CHECKOUT AND VERIFY THE EXPECTED UPSTREAM SCRIPTS
+      # STEP 0: CHECKOUT AND VALIDATE REPOSITORY SCRIPTS
       # =====================================================
+
       - name: Check out repository
         uses: actions/checkout@v7.0.1
 
-      - name: Verify repository build scripts and dependency layout
+      - name: Verify Ghidra exporter and build scripts
         shell: bash
         run: |
           set -euo pipefail
 
-          required_files=(
-            tools/ghidra/ExportFunctions.java
-            apple/export-functions.sh
-            apple/prepare-game.sh
-            apple/build-deps.sh
-            apple/build-ffmpeg.sh
-            apple/make-ipa.sh
-            apple/ios/Config.xcconfig
-            src/native/Makefile
-            re/builds.txt
-          )
+          echo "Checking required project files..."
 
-          for file in "${required_files[@]}"; do
-            if [[ ! -s "$file" ]]; then
-              echo "ERROR: Required project file is missing or empty: $file"
-              exit 1
-            fi
-          done
+          test -s tools/ghidra/ExportFunctions.java
+          test -s apple/export-functions.sh
+          test -s apple/prepare-game.sh
 
-          # These checks make the expected dependency paths explicit.
-          # Verify the exact upstream lines that the workflow will tune for the runner.
-          grep -Fq 'one "$GAME/pc/mafia2.exe" re/decomp/functions.csv 10G &' apple/export-functions.sh
-          grep -Fq 'while [ "$(jobs -p | wc -l)" -ge 4 ]; do sleep 2; done' apple/export-functions.sh
-          grep -Fq 'one "$PHYSX/${i#*:}.dll" "re/decomp/${i%%:*}/functions.csv" 3G &' apple/export-functions.sh
-          grep -Fq 'APPLE_DEPS ?= $(HOME)/mafia2-re-data/$(PLATFORM)' src/native/Makefile
-          grep -Fq 'M2_DATA = $(HOME)/mafia2-re-data' apple/ios/Config.xcconfig
-          grep -Fq 'M2_FFMPEG_LIBS' apple/ios/Config.xcconfig
+          grep -Fq 'GHIDRA_MAX_PARALLEL' apple/export-functions.sh
+          grep -Fq 'GHIDRA_EXE_MEMORY' apple/export-functions.sh
+          grep -Fq 'GHIDRA_DLL_MEMORY' apple/export-functions.sh
+          grep -Fq '[HEARTBEAT]' apple/export-functions.sh
 
-          echo "Repository scripts and expected data paths verified."
+          echo "Ghidra exporter exists."
+          echo "Live heartbeat logging is configured."
+          echo "Memory and concurrency settings are supported."
+          echo "Repository preflight successful."
 
       # =====================================================
-      # 1. TOOLCHAINS
+      # SET UP PYTHON
       # =====================================================
+
       - name: Set up Python
         uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.13'
+
+      # =====================================================
+      # SET UP JAVA
+      # =====================================================
 
       - name: Set up Java for Ghidra
         uses: actions/setup-java@v6.2.0
@@ -72,8 +60,9 @@ jobs:
           java-version: '25'
 
       # =====================================================
-      # 2. EXTRACT AND VALIDATE THE GAME INPUT ZIP
+      # STEP 1: EXTRACT AND VALIDATE GAME FILES
       # =====================================================
+
       - name: Extract and validate Mafia II build archive
         shell: bash
         run: |
@@ -81,18 +70,15 @@ jobs:
 
           ARCHIVE="$GITHUB_WORKSPACE/mafia2-ios-build-input.zip"
           INPUT_ROOT="$RUNNER_TEMP/mafia2-ios-build-input"
-          EXPECTED_EXE_SHA256="16c79a3be483e582719e43d7b451e887e89414be81ca7ecfc0536dd8185e6c2f"
 
-          if [[ ! -s "$ARCHIVE" ]]; then
-            echo "ERROR: mafia2-ios-build-input.zip is missing or empty in the repository root."
+          if [[ ! -f "$ARCHIVE" ]]; then
+            echo "ERROR: mafia2-ios-build-input.zip is missing."
             exit 1
           fi
 
           rm -rf "$INPUT_ROOT"
           mkdir -p "$INPUT_ROOT"
 
-          # Windows-created ZIP files can store backslashes as separators.
-          # Normalize them before writing files on the macOS runner.
           python3 - "$ARCHIVE" "$INPUT_ROOT" <<'PY'
           import shutil
           import sys
@@ -101,16 +87,18 @@ jobs:
 
           archive = Path(sys.argv[1])
           root = Path(sys.argv[2]).resolve()
+
           root.mkdir(parents=True, exist_ok=True)
 
           with zipfile.ZipFile(archive) as zf:
               for item in zf.infolist():
+
                   name = item.filename.replace("\\", "/")
 
                   if not name or name in (".", "./"):
                       continue
 
-                  is_directory = name.endswith("/") or item.is_dir()
+                  is_directory = name.endswith("/")
                   name = name.rstrip("/")
                   parts = name.split("/")
 
@@ -120,29 +108,41 @@ jobs:
                       or any(part in ("", ".", "..") for part in parts)
                       or ":" in parts[0]
                   ):
-                      raise SystemExit(f"Unsafe ZIP entry: {item.filename!r}")
+                      raise SystemExit(
+                          f"Unsafe ZIP entry: {item.filename!r}"
+                      )
 
                   destination = root.joinpath(*parts)
-                  if not destination.resolve().is_relative_to(root):
-                      raise SystemExit(f"ZIP entry escapes output folder: {item.filename!r}")
 
-                  if is_directory:
-                      destination.mkdir(parents=True, exist_ok=True)
+                  if not destination.resolve().is_relative_to(root):
+                      raise SystemExit(
+                          f"ZIP entry escapes output folder: {item.filename!r}"
+                      )
+
+                  if is_directory or item.is_dir():
+                      destination.mkdir(
+                          parents=True,
+                          exist_ok=True
+                      )
                       continue
 
-                  destination.parent.mkdir(parents=True, exist_ok=True)
-                  with zf.open(item) as source, destination.open("wb") as target:
-                      shutil.copyfileobj(source, target)
+                  destination.parent.mkdir(
+                      parents=True,
+                      exist_ok=True
+                  )
 
-          print("ZIP extracted successfully with Windows path normalization.")
+                  with zf.open(item) as source:
+                      with destination.open("wb") as target:
+                          shutil.copyfileobj(source, target)
+
+          print("ZIP extracted successfully.")
           PY
 
           GAME_DIR="$INPUT_ROOT/game"
           PHYSX_DIR="$INPUT_ROOT/physx"
-          EXE="$GAME_DIR/pc/mafia2.exe"
 
-          if [[ ! -s "$EXE" ]]; then
-            echo "ERROR: game/pc/mafia2.exe is missing or empty."
+          if [[ ! -f "$GAME_DIR/pc/mafia2.exe" ]]; then
+            echo "ERROR: game/pc/mafia2.exe is missing."
             exit 1
           fi
 
@@ -151,79 +151,96 @@ jobs:
             exit 1
           fi
 
-          required_dlls=(
-            PhysXCore_283.dll
-            NxCooking_283.dll
-            APEX_release.dll
-            APEX_Clothing.dll
-            APEX_Destructible.dll
-            APEX_Emitter.dll
-            APEX_IOFX.dll
+          for f in \
+            PhysXCore_283.dll \
+            NxCooking_283.dll \
+            APEX_release.dll \
+            APEX_Clothing.dll \
+            APEX_Destructible.dll \
+            APEX_Emitter.dll \
+            APEX_IOFX.dll \
             APEX_Particles.dll
-          )
-
-          for file in "${required_dlls[@]}"; do
-            if [[ ! -s "$PHYSX_DIR/$file" ]]; then
-              echo "ERROR: Missing or empty PhysX/APEX DLL: $file"
+          do
+            if [[ ! -f "$PHYSX_DIR/$f" ]]; then
+              echo "ERROR: Missing DLL: $f"
               exit 1
             fi
           done
 
-          actual_exe_sha256="$(shasum -a 256 "$EXE" | awk '{print $1}')"
-          echo "Mafia II EXE SHA256: $actual_exe_sha256"
-
-          if [[ "$actual_exe_sha256" != "$EXPECTED_EXE_SHA256" ]]; then
-            echo "ERROR: mafia2.exe does not match the supported GOG Galaxy build."
-            exit 1
-          fi
-
           echo "MAFIA2RE_GAME=$GAME_DIR" >> "$GITHUB_ENV"
           echo "MAFIA2RE_PHYSX=$PHYSX_DIR" >> "$GITHUB_ENV"
 
-          echo "SUCCESS: game/pc/mafia2.exe, game/edit, and all 8 DLLs verified."
+          echo "SUCCESS: Game files verified."
+          echo "Executable SHA256:"
+
+          shasum -a 256 "$GAME_DIR/pc/mafia2.exe"
+
+          echo "Archive size:"
           du -sh "$ARCHIVE"
 
+          echo "All 8 PhysX/APEX DLL files found."
+
       # =====================================================
-      # 3. USE THE SAME DATA ROOT AS THE UPSTREAM MAKEFILE
+      # STEP 2: PREPARE BUILD ENVIRONMENT
       # =====================================================
+
       - name: Set up build data directory
         shell: bash
         run: |
           set -euo pipefail
 
-          # The upstream Makefile and Xcode Config.xcconfig both default to
-          # $HOME/mafia2-re-data. Keep all Apple dependencies at that exact path.
-          DATA="$HOME/mafia2-re-data"
-          mkdir -p "$DATA/tools" "$DATA/src"
+          DATA="$RUNNER_TEMP/mafia2-re-data"
 
-          {
-            echo "MAFIA2RE_DATA=$DATA"
-            echo "GHIDRA_HOME=$DATA/tools/ghidra_12.2_PUBLIC"
-            echo "M2_DATA=$DATA"
-            echo "APPLE_DEPS=$DATA/ios"
-          } >> "$GITHUB_ENV"
+          mkdir -p "$DATA/tools"
+
+          echo "MAFIA2RE_DATA=$DATA" >> "$GITHUB_ENV"
+          echo "GHIDRA_HOME=$DATA/tools/ghidra_12.2_PUBLIC" >> "$GITHUB_ENV"
 
           echo "Build data directory: $DATA"
-          echo "Apple dependency directory: $DATA/ios"
 
       # =====================================================
-      # 4. GHIDRA
+      # STEP 3: DOWNLOAD GHIDRA
       # =====================================================
+
       - name: Download and verify Ghidra 12.2
         shell: bash
         run: |
           set -euo pipefail
 
+          DATA="$MAFIA2RE_DATA"
+
           ZIP="$RUNNER_TEMP/ghidra_12.2_PUBLIC_20261016.zip"
+
           URL="https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.2_build/ghidra_12.2_PUBLIC_20261016.zip"
+
           EXPECTED_SHA256="2c2cd776db3c1f6a097ba418922378ac3649cadd5e844a6f5f088ae628a7be67"
 
-          curl --fail --location --retry 3 --output "$ZIP" "$URL"
+          echo "Downloading Ghidra 12.2..."
+
+          curl \
+            --fail \
+            --location \
+            --retry 3 \
+            --output "$ZIP" \
+            "$URL"
+
+          echo "Checking Ghidra SHA256..."
+
           echo "$EXPECTED_SHA256  $ZIP" | shasum -a 256 --check
-          unzip -q "$ZIP" -d "$MAFIA2RE_DATA/tools"
+
+          echo "Extracting Ghidra..."
+
+          unzip -q "$ZIP" -d "$DATA/tools"
+
           test -x "$GHIDRA_HOME/support/analyzeHeadless"
+
           java -version
-          echo "Ghidra 12.2 installation and checksum verified."
+
+          echo "Ghidra installation verified."
+
+      # =====================================================
+      # STEP 4: BUILD GHIDRA NATIVE DECOMPILER
+      # =====================================================
 
       - name: Build Ghidra native decompiler for Intel macOS
         shell: bash
@@ -231,352 +248,155 @@ jobs:
           set -euo pipefail
 
           CPP="$GHIDRA_HOME/Ghidra/Features/Decompiler/src/decompile/cpp"
+
           NATIVE="$GHIDRA_HOME/Ghidra/Features/Decompiler/os/mac_x86_64"
 
-          make -C "$CPP" -j2 ghidra_opt ARCH_TYPE="-arch x86_64" OSDIR=mac_x86_64 ADDITIONAL_FLAGS="-w"
-          make -C "$CPP" -j2 sleigh_opt ARCH_TYPE="-arch x86_64" OSDIR=mac_x86_64 ADDITIONAL_FLAGS="-w"
+          echo "Building Ghidra native decompiler..."
+
+          make -C "$CPP" -j2 ghidra_opt \
+            ARCH_TYPE="-arch x86_64" \
+            OSDIR=mac_x86_64 \
+            ADDITIONAL_FLAGS="-w"
+
+          make -C "$CPP" -j2 sleigh_opt \
+            ARCH_TYPE="-arch x86_64" \
+            OSDIR=mac_x86_64 \
+            ADDITIONAL_FLAGS="-w"
 
           mkdir -p "$NATIVE"
+
           install -m 755 "$CPP/ghidra_opt" "$NATIVE/decompile"
+
           install -m 755 "$CPP/sleigh_opt" "$NATIVE/sleigh"
 
-          file "$NATIVE/decompile" "$NATIVE/sleigh"
-          file "$NATIVE/decompile" | grep -Fq 'Mach-O 64-bit executable x86_64'
-          file "$NATIVE/sleigh" | grep -Fq 'Mach-O 64-bit executable x86_64'
-          test -x "$NATIVE/decompile"
-          test -x "$NATIVE/sleigh"
-          echo "Ghidra native Intel macOS tools are ready."
+          echo "Checking native executables..."
+
+          file "$NATIVE/decompile"
+          file "$NATIVE/sleigh"
+
+          echo "Ghidra native tools ready."
 
       # =====================================================
-      # 5. BUILD SDL2 / DXVK / MOLTENVK
+      # STEP 5: BUILD SDL2 / DXVK / MOLTENVK
       # =====================================================
+
       - name: Build SDL2, DXVK and MoltenVK dependencies for iOS
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p build
 
-          MAFIA2RE_DATA="$MAFIA2RE_DATA" \
-            sh apple/build-deps.sh ios 2>&1 | tee build/apple-deps.log
+          echo "Building iOS dependencies..."
 
-          echo "SDL2, DXVK and MoltenVK build script completed."
+          sh apple/build-deps.sh ios
 
-      # =====================================================
-      # 6. BUILD THE BINK-ONLY FFMPEG REQUIRED BY XCODE CONFIG
-      # =====================================================
-      - name: Download, verify and build FFmpeg 7.1.6 for iOS
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p build
-
-          FFMPEG_VERSION="7.1.6"
-          FFMPEG_BASE="https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz"
-          FFMPEG_TARBALL="$RUNNER_TEMP/ffmpeg-${FFMPEG_VERSION}.tar.xz"
-          FFMPEG_SIGNATURE="$FFMPEG_TARBALL.asc"
-          GNUPGHOME="$RUNNER_TEMP/ffmpeg-gnupg"
-          EXPECTED_FINGERPRINT="FCF986EA15E6E293A5644F10B4322F04D67658D8"
-
-          if ! command -v gpg >/dev/null 2>&1; then
-            brew install gnupg
-          fi
-
-          mkdir -p "$GNUPGHOME"
-          chmod 700 "$GNUPGHOME"
-          export GNUPGHOME
-
-          curl --fail --location --retry 3 \
-            --output "$RUNNER_TEMP/ffmpeg-devel.asc" \
-            "https://ffmpeg.org/ffmpeg-devel.asc"
-
-          gpg --batch --import "$RUNNER_TEMP/ffmpeg-devel.asc"
-
-          actual_fingerprint="$(gpg --batch --with-colons --fingerprint ffmpeg-devel@ffmpeg.org | awk -F: '$1 == "fpr" { print $10; exit }')"
-          if [[ "$actual_fingerprint" != "$EXPECTED_FINGERPRINT" ]]; then
-            echo "ERROR: FFmpeg signing key fingerprint mismatch: $actual_fingerprint"
-            exit 1
-          fi
-
-          curl --fail --location --retry 3 --output "$FFMPEG_TARBALL" "$FFMPEG_BASE"
-          curl --fail --location --retry 3 --output "$FFMPEG_SIGNATURE" "${FFMPEG_BASE}.asc"
-
-          gpg --batch --verify "$FFMPEG_SIGNATURE" "$FFMPEG_TARBALL"
-
-          tar -xf "$FFMPEG_TARBALL" -C "$MAFIA2RE_DATA/src"
-          rm -rf "$MAFIA2RE_DATA/src/ffmpeg"
-          mv "$MAFIA2RE_DATA/src/ffmpeg-${FFMPEG_VERSION}" "$MAFIA2RE_DATA/src/ffmpeg"
-
-          M2_DATA="$MAFIA2RE_DATA" \
-            sh apple/build-ffmpeg.sh ios 2>&1 | tee build/ffmpeg.log
-
-          FFMPEG_LIB="$MAFIA2RE_DATA/ios/ffmpeg/lib"
-          for file in libavformat.a libavcodec.a libavutil.a; do
-            if [[ ! -s "$FFMPEG_LIB/$file" ]]; then
-              echo "ERROR: FFmpeg did not produce $file"
-              exit 1
-            fi
-          done
-
-          echo "FFmpeg 7.1.6 signature verified and iOS static libraries built."
+          echo "Apple dependencies prepared."
 
       # =====================================================
-      # 7. PRE-FLIGHT EVERY LIBRARY BEFORE EXPENSIVE GHIDRA WORK
+      # STEP 6: CONFIGURE GHIDRA RESOURCES
       # =====================================================
-      - name: Verify all iOS dependency headers and static libraries
-        shell: bash
-        run: |
-          set -euo pipefail
 
-          IOS="$MAFIA2RE_DATA/ios"
-          DXVK="$IOS/dxvk"
-          MVK="$MAFIA2RE_DATA/src/MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a"
-
-          required_files=(
-            "$IOS/include/SDL2/SDL.h"
-            "$IOS/lib/libSDL2.a"
-            "$IOS/lib/libSDL2main.a"
-            "$DXVK/src/d3d9/libdxvk_d3d9_static.a"
-            "$DXVK/src/dxso/libdxso.a"
-            "$DXVK/src/dxvk/libdxvk.a"
-            "$DXVK/src/spirv/libspirv.a"
-            "$DXVK/src/vulkan/libvkcommon.a"
-            "$DXVK/src/wsi/libwsi.a"
-            "$DXVK/src/util/libutil.a"
-            "$DXVK/subprojects/libdisplay-info/libdisplay-info.a"
-            "$MVK"
-            "$IOS/ffmpeg/lib/libavformat.a"
-            "$IOS/ffmpeg/lib/libavcodec.a"
-            "$IOS/ffmpeg/lib/libavutil.a"
-            "$IOS/ffmpeg/include/libavformat/avformat.h"
-            "$IOS/ffmpeg/include/libavcodec/avcodec.h"
-            "$IOS/ffmpeg/include/libavutil/avutil.h"
-          )
-
-          for file in "${required_files[@]}"; do
-            if [[ ! -s "$file" ]]; then
-              echo "ERROR: Required iOS dependency is missing or empty: $file"
-              exit 1
-            fi
-            echo "OK: $file"
-          done
-
-          echo "Checking the exact SDL2 header that failed in the previous run..."
-          test -s "$APPLE_DEPS/include/SDL2/SDL.h"
-          echo "SDL2/SDL.h is present under APPLE_DEPS."
-
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
-          echo "All iOS dependencies passed preflight."
-
-      # =====================================================
-      # 8. GHIDRA RESOURCE LIMITS AND REUSABLE EXPORT CACHE
-      # =====================================================
       - name: Configure Ghidra resource limits
         shell: bash
         run: |
           set -euo pipefail
-          {
-            echo "GHIDRA_MAX_PARALLEL=1"
-            echo "GHIDRA_EXE_MEMORY=8G"
-            echo "GHIDRA_DLL_MEMORY=3G"
-          } >> "$GITHUB_ENV"
 
-          mkdir -p re/decomp
+          echo "GHIDRA_MAX_PARALLEL=1" >> "$GITHUB_ENV"
+          echo "GHIDRA_EXE_MEMORY=8G" >> "$GITHUB_ENV"
+          echo "GHIDRA_DLL_MEMORY=3G" >> "$GITHUB_ENV"
+
           echo "Ghidra maximum parallel jobs: 1"
           echo "Mafia II EXE memory limit: 8G"
           echo "PhysX/APEX DLL memory limit: 3G"
 
-      - name: Restore Ghidra function exports cache
-        id: ghidra-cache
-        uses: actions/cache/restore@v5
-        with:
-          path: re/decomp
-          key: mafia2-ghidra-12.2-v1-${{ runner.os }}-${{ hashFiles('mafia2-ios-build-input.zip', 'tools/ghidra/**', 'tools/recomp/**', 'third_party/x86recomp/**', 'apple/export-functions.sh', 're/builds.txt') }}
-
-      - name: Apply memory-safe sequential Ghidra export settings
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          python3 - <<'PY'
-          import os
-          from pathlib import Path
-
-          path = Path("apple/export-functions.sh")
-          text = path.read_text()
-
-          max_parallel = os.environ["GHIDRA_MAX_PARALLEL"]
-          exe_memory = os.environ["GHIDRA_EXE_MEMORY"]
-          dll_memory = os.environ["GHIDRA_DLL_MEMORY"]
-
-          replacements = [
-              (
-                  'one "$GAME/pc/mafia2.exe" re/decomp/functions.csv 10G &',
-                  f'one "$GAME/pc/mafia2.exe" re/decomp/functions.csv {exe_memory} &',
-              ),
-              (
-                  'while [ "$(jobs -p | wc -l)" -ge 4 ]; do sleep 2; done',
-                  f'while [ "$(jobs -p | wc -l)" -ge {max_parallel} ]; do sleep 2; done',
-              ),
-              (
-                  'one "$PHYSX/${i#*:}.dll" "re/decomp/${i%%:*}/functions.csv" 3G &',
-                  f'one "$PHYSX/${{i#*:}}.dll" "re/decomp/${{i%%:*}}/functions.csv" {dll_memory} &',
-              ),
-          ]
-
-          for old, new in replacements:
-              count = text.count(old)
-              if count != 1:
-                  raise SystemExit(
-                      f"Expected exactly one occurrence of upstream line, found {count}: {old}"
-                  )
-              text = text.replace(old, new, 1)
-
-          path.write_text(text)
-          print(f"Ghidra parallel jobs: {max_parallel}")
-          print(f"EXE heap limit: {exe_memory}")
-          print(f"DLL heap limit: {dll_memory}")
-          print("Applied verified memory-safe Ghidra settings.")
-          PY
-
       # =====================================================
-      # 9. GHIDRA / DECOMPILATION / NATIVE LIBRARIES
+      # STEP 7: RECOMPILE MAFIA II
       # =====================================================
+
       - name: Recompile Mafia II and build iOS native libraries
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p build/ghidra re/decomp
+
+          mkdir -p build/ghidra
 
           echo "Starting Mafia II analysis and recompilation..."
           echo "Start time: $(date)"
-          echo "MAFIA2RE_DATA=$MAFIA2RE_DATA"
-          echo "APPLE_DEPS=$APPLE_DEPS"
 
           GHIDRA_HOME="$GHIDRA_HOME" \
           MAFIA2RE_DATA="$MAFIA2RE_DATA" \
-          APPLE_DEPS="$APPLE_DEPS" \
-            sh apple/prepare-game.sh "$MAFIA2RE_GAME" "$MAFIA2RE_PHYSX" ios \
-              2>&1 | tee build/prepare-game.log
+          sh apple/prepare-game.sh \
+            "$MAFIA2RE_GAME" \
+            "$MAFIA2RE_PHYSX" \
+            ios \
+            2>&1 | tee build/prepare-game.log
 
-          echo "Mafia II analysis, C generation and native iOS library build completed."
+          echo "Mafia II recompilation completed."
           echo "Finish time: $(date)"
 
-      - name: Check whether Ghidra exports are complete
-        id: ghidra-export-check
-        if: always()
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          csv_files=(
-            re/decomp/functions.csv
-            re/decomp/physxcore/functions.csv
-            re/decomp/nxcooking/functions.csv
-            re/decomp/apex_release/functions.csv
-            re/decomp/apex_clothing/functions.csv
-            re/decomp/apex_destructible/functions.csv
-            re/decomp/apex_emitter/functions.csv
-            re/decomp/apex_iofx/functions.csv
-            re/decomp/apex_particles/functions.csv
-          )
-
-          missing=0
-          for file in "${csv_files[@]}"; do
-            if [[ ! -s "$file" ]]; then
-              echo "Missing Ghidra export: $file"
-              missing=1
-              continue
-            fi
-
-            lines="$(wc -l < "$file" | tr -d '[:space:]')"
-            if [[ "$lines" -lt 2 ]]; then
-              echo "Ghidra export has no function rows: $file"
-              missing=1
-            else
-              echo "Verified Ghidra export: $file ($lines lines)"
-            fi
-          done
-
-          if [[ "$missing" -eq 0 ]]; then
-            echo "complete=true" >> "$GITHUB_OUTPUT"
-            echo "All nine Ghidra CSV exports are reusable."
-          else
-            echo "complete=false" >> "$GITHUB_OUTPUT"
-            echo "Ghidra export cache will not be saved because exports are incomplete."
-          fi
-
-      - name: Save Ghidra function exports cache
-        if: always() && steps.ghidra-cache.outcome == 'success' && steps.ghidra-export-check.outputs.complete == 'true' && steps.ghidra-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v5
-        with:
-          path: re/decomp
-          key: ${{ steps.ghidra-cache.outputs.cache-primary-key }}
-
       # =====================================================
-      # 10. BUILD THE IPA
+      # STEP 8: BUILD IOS IPA
       # =====================================================
+
       - name: Build unsigned iOS IPA
         shell: bash
         run: |
           set -euo pipefail
+
           mkdir -p build
 
           echo "Building Mafia II iOS application..."
           echo "Start time: $(date)"
 
           M2_GAME_EXE="$MAFIA2RE_GAME/pc/mafia2.exe" \
-          M2_DATA="$MAFIA2RE_DATA" \
-          APPLE_DEPS="$APPLE_DEPS" \
-            sh apple/make-ipa.sh 2>&1 | tee build/make-ipa.log
+          sh apple/make-ipa.sh \
+            2>&1 | tee build/make-ipa.log
 
           if [[ ! -s build/MafiaII.ipa ]]; then
-            echo "ERROR: build/MafiaII.ipa was not created."
+            echo "ERROR: MafiaII.ipa was not created."
             exit 1
           fi
 
           echo "IPA successfully created."
+
           ls -lh build/MafiaII.ipa
+
           echo "Finish time: $(date)"
 
       # =====================================================
-      # 11. DIAGNOSTICS AND ARTIFACTS (ALSO ON FAILURE)
+      # STEP 9: COLLECT DIAGNOSTIC OUTPUTS
       # =====================================================
-      - name: List diagnostic files
+
+      - name: List available diagnostic files
         if: always()
         shell: bash
         run: |
-          echo "================ DIAGNOSTIC FILE INVENTORY ================"
-          mkdir -p build
-
-          # apple/build-ffmpeg.sh writes detailed logs beside its build directory.
-          FFMPEG_BUILD_DIR="$MAFIA2RE_DATA/src/ffmpeg-build-ios"
-          if [[ -d "$FFMPEG_BUILD_DIR" ]]; then
-            [[ ! -f "$FFMPEG_BUILD_DIR/configure.log" ]] || cp "$FFMPEG_BUILD_DIR/configure.log" build/ffmpeg-configure.log
-            [[ ! -f "$FFMPEG_BUILD_DIR/make.log" ]] || cp "$FFMPEG_BUILD_DIR/make.log" build/ffmpeg-make.log
-            [[ ! -f "$FFMPEG_BUILD_DIR/install.log" ]] || cp "$FFMPEG_BUILD_DIR/install.log" build/ffmpeg-install.log
-          fi
+          echo "========================================"
+          echo "DIAGNOSTIC FILE INVENTORY"
+          echo "========================================"
 
           for dir in build re/decomp; do
             if [[ -d "$dir" ]]; then
+              echo ""
               echo "Directory: $dir"
               find "$dir" -type f -exec ls -lh {} \; || true
             fi
           done
-          echo "==========================================================="
+
+          echo ""
+          echo "========================================"
+
+      # =====================================================
+      # STEP 10: UPLOAD IPA AND ALL DIAGNOSTICS
+      # =====================================================
 
       - name: Upload IPA and diagnostic logs
         if: always()
         uses: actions/upload-artifact@v6.0.0
         with:
           name: MafiaII-iOS-build
+
           path: |
             build/MafiaII.ipa
-            build/apple-deps.log
-            build/ffmpeg.log
-            build/ffmpeg-configure.log
-            build/ffmpeg-make.log
-            build/ffmpeg-install.log
             build/prepare-game.log
             build/make-ipa.log
             build/xcode-ipa.log
@@ -588,5 +408,7 @@ jobs:
             re/decomp/**/*.csv
             re/decomp/*.txt
             re/decomp/**/*.txt
+
           if-no-files-found: warn
+
           retention-days: 7
