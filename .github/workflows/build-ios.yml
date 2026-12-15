@@ -353,6 +353,9 @@ jobs:
           FFMPEG_OUTPUT="$MAFIA2RE_DATA/ios/ffmpeg"
 
           mkdir -p "$MAFIA2RE_DATA/src" build/ffmpeg
+          # Keep every post-build check in the uploaded artifact as well as Actions output.
+          exec > >(tee build/ffmpeg/validation.log) 2>&1
+
           echo "========================================"
           echo "Preparing FFmpeg release/7.1 for iOS ARM64"
           echo "========================================"
@@ -424,8 +427,9 @@ jobs:
 
             echo "Inspecting $FILE"
             file "$FILE"
-            lipo -info "$FILE"
-            if ! lipo -verify_arch arm64 "$FILE"; then
+            lipo "$FILE" -info
+            # lipo requires the input file before -verify_arch.
+            if ! lipo "$FILE" -verify_arch arm64; then
               echo "ERROR: $FILE does not contain the required arm64 architecture."
               exit 1
             fi
