@@ -1,4 +1,3 @@
-
 name: Build Mafia II iOS IPA
 
 on:
@@ -33,6 +32,7 @@ jobs:
             apple/export-functions.sh
             apple/prepare-game.sh
             apple/build-deps.sh
+            apple/build-ffmpeg.sh
             apple/make-ipa.sh
           )
 
@@ -47,7 +47,6 @@ jobs:
           grep -Fq 'GHIDRA_EXE_MEMORY' apple/export-functions.sh
           grep -Fq 'GHIDRA_DLL_MEMORY' apple/export-functions.sh
           grep -Fq '[HEARTBEAT]' apple/export-functions.sh
-
           echo "Repository scripts and Ghidra controls verified."
 
       # =====================================================
@@ -71,7 +70,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           ARCHIVE="$GITHUB_WORKSPACE/mafia2-ios-build-input.zip"
           INPUT_ROOT="$RUNNER_TEMP/mafia2-ios-build-input"
           EXPECTED_EXE_SHA256="16c79a3be483e582719e43d7b451e887e89414be81ca7ecfc0536dd8185e6c2f"
@@ -95,7 +93,6 @@ jobs:
           archive = Path(sys.argv[1])
           root = Path(sys.argv[2]).resolve()
           root.mkdir(parents=True, exist_ok=True)
-
           with zipfile.ZipFile(archive) as zf:
               for item in zf.infolist():
                   name = item.filename.replace("\\", "/")
@@ -105,7 +102,6 @@ jobs:
                   is_directory = item.is_dir() or name.endswith("/")
                   name = name.rstrip("/")
                   parts = name.split("/")
-
                   if (
                       name.startswith("/")
                       or not parts
@@ -122,7 +118,6 @@ jobs:
                   destination = root.joinpath(*parts)
                   if not destination.resolve().is_relative_to(root):
                       raise SystemExit(f"ZIP entry escapes output folder: {item.filename!r}")
-
                   if is_directory:
                       destination.mkdir(parents=True, exist_ok=True)
                       continue
@@ -183,14 +178,13 @@ jobs:
 
       # =====================================================
       # STEP 3: USE ONE CANONICAL DATA DIRECTORY
-      # IMPORTANT: The native Makefile and Xcode config in the
-      # supplied build log resolve dependencies under $HOME.
+      # IMPORTANT: The native Makefile and Xcode config resolve
+      # dependencies under $HOME.
       # =====================================================
       - name: Set up canonical build data directory
         shell: bash
         run: |
           set -euo pipefail
-
           DATA="$HOME/mafia2-re-data"
           rm -rf "$DATA"
           mkdir -p "$DATA/tools" "$GITHUB_WORKSPACE/build/ghidra"
@@ -209,7 +203,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           ZIP="$RUNNER_TEMP/ghidra_12.2_PUBLIC_20261016.zip"
           URL="https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.2_build/ghidra_12.2_PUBLIC_20261016.zip"
           EXPECTED_SHA256="2c2cd776db3c1f6a097ba418922378ac3649cadd5e844a6f5f088ae628a7be67"
@@ -219,7 +212,6 @@ jobs:
 
           echo "Checking Ghidra SHA256..."
           echo "$EXPECTED_SHA256  $ZIP" | shasum -a 256 --check
-
           echo "Extracting Ghidra..."
           unzip -q "$ZIP" -d "$MAFIA2RE_DATA/tools"
 
@@ -239,7 +231,6 @@ jobs:
           NATIVE="$GHIDRA_HOME/Ghidra/Features/Decompiler/os/mac_x86_64"
 
           echo "Building Ghidra native decompiler..."
-
           make -C "$CPP" -j2 ghidra_opt \
             ARCH_TYPE="-arch x86_64" \
             OSDIR=mac_x86_64 \
@@ -253,7 +244,6 @@ jobs:
           mkdir -p "$NATIVE"
           install -m 755 "$CPP/ghidra_opt" "$NATIVE/decompile"
           install -m 755 "$CPP/sleigh_opt" "$NATIVE/sleigh"
-
           file "$NATIVE/decompile"
           file "$NATIVE/sleigh"
           echo "Ghidra native tools ready."
@@ -265,7 +255,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           mkdir -p build
           echo "Building iOS dependencies..."
           echo "MAFIA2RE_DATA=$MAFIA2RE_DATA"
@@ -276,7 +265,6 @@ jobs:
           SDL_INCLUDE="$HOME/mafia2-re-data/ios/include"
           SDL_HEADER="$SDL_INCLUDE/SDL2/SDL.h"
           SDL_LIBRARY="$HOME/mafia2-re-data/ios/lib/libSDL2.a"
-
           echo "SDL include directory: $SDL_INCLUDE"
           echo "SDL header: $SDL_HEADER"
           echo "SDL static library: $SDL_LIBRARY"
@@ -300,6 +288,73 @@ jobs:
           echo "Apple dependencies prepared."
 
       # =====================================================
+      # STEP 6.5: BUILD FFMPEG FOR IOS BINK VIDEO SUPPORT
+      # =====================================================
+      - name: Build FFmpeg static libraries for iOS
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          FFMPEG_SOURCE="$MAFIA2RE_DATA/src/ffmpeg"
+          FFMPEG_OUTPUT="$MAFIA2RE_DATA/ios/ffmpeg"
+
+          mkdir -p "$MAFIA2RE_DATA/src" build
+
+          echo "========================================"
+          echo "Preparing FFmpeg release/7.1"
+          echo "========================================"
+
+          if [[ ! -x "$FFMPEG_SOURCE/configure" ]]; then
+            rm -rf "$FFMPEG_SOURCE"
+            git clone \
+              --depth 1 \
+              --single-branch \
+              --branch release/7.1 \
+              https://git.ffmpeg.org/ffmpeg.git \
+              "$FFMPEG_SOURCE"
+          fi
+
+          if [[ ! -x "$FFMPEG_SOURCE/configure" ]]; then
+            echo "ERROR: FFmpeg configure script was not found."
+            exit 1
+          fi
+
+          echo "FFmpeg source revision:"
+          git -C "$FFMPEG_SOURCE" log -1 --format='%H %cs %s'
+
+          echo "Building FFmpeg for iOS ARM64..."
+          M2_DATA="$MAFIA2RE_DATA" \
+            sh apple/build-ffmpeg.sh ios \
+            2>&1 | tee build/build-ffmpeg.log
+
+          echo "========================================"
+          echo "Validating FFmpeg libraries"
+          echo "========================================"
+
+          for LIB in libavformat.a libavcodec.a libavutil.a; do
+            FILE="$FFMPEG_OUTPUT/lib/$LIB"
+            if [[ ! -s "$FILE" ]]; then
+              echo "ERROR: Required FFmpeg library is missing: $FILE"
+              exit 1
+            fi
+            lipo -verify_arch arm64 "$FILE"
+            echo "OK: $LIB (arm64)"
+          done
+
+          for HEADER in \
+            libavformat/avformat.h \
+            libavcodec/avcodec.h \
+            libavutil/avutil.h
+          do
+            if [[ ! -s "$FFMPEG_OUTPUT/include/$HEADER" ]]; then
+              echo "ERROR: Required FFmpeg header is missing: $FFMPEG_OUTPUT/include/$HEADER"
+              exit 1
+            fi
+          done
+
+          echo "SUCCESS: FFmpeg libraries and headers are ready for iOS."
+
+      # =====================================================
       # STEP 7: CONFIGURE GHIDRA RESOURCE LIMITS
       # =====================================================
       - name: Configure Ghidra resource limits
@@ -312,7 +367,6 @@ jobs:
             echo "GHIDRA_EXE_MEMORY=8G"
             echo "GHIDRA_DLL_MEMORY=3G"
           } >> "$GITHUB_ENV"
-
           echo "Ghidra maximum parallel jobs: 1"
           echo "Mafia II EXE memory limit: 8G"
           echo "PhysX/APEX DLL memory limit: 3G"
@@ -324,12 +378,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           mkdir -p build/ghidra
           echo "Starting Mafia II analysis and recompilation..."
           echo "MAFIA2RE_DATA=$MAFIA2RE_DATA"
           echo "GHIDRA_HOME=$GHIDRA_HOME"
           echo "Expected SDL2 header: $MAFIA2RE_DATA/ios/include/SDL2/SDL.h"
+          echo "Expected FFmpeg library: $MAFIA2RE_DATA/ios/ffmpeg/lib/libavcodec.a"
           echo "Start time: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 
           GHIDRA_HOME="$GHIDRA_HOME" \
@@ -369,7 +423,6 @@ jobs:
 
           echo "Checking IPA ZIP integrity..."
           unzip -t "$IPA"
-
           python3 - "$IPA" <<'PY'
           import sys
           import zipfile
@@ -403,7 +456,6 @@ jobs:
           echo "========================================"
           echo "DIAGNOSTIC FILE INVENTORY"
           echo "========================================"
-
           for dir in build re/decomp; do
             if [[ -d "$dir" ]]; then
               echo "Directory: $dir"
