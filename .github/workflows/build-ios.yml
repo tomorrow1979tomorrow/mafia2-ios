@@ -28,12 +28,16 @@ jobs:
           set -euo pipefail
 
           required_files=(
+            re/builds.txt
             tools/ghidra/ExportFunctions.java
             apple/export-functions.sh
             apple/prepare-game.sh
             apple/build-deps.sh
             apple/build-ffmpeg.sh
             apple/make-ipa.sh
+            src/native/Makefile
+            apple/ios/MafiaII.xcodeproj/project.pbxproj
+            apple/ios/Config.xcconfig
           )
 
           for file in "${required_files[@]}"; do
@@ -47,7 +51,11 @@ jobs:
           grep -Fq 'GHIDRA_EXE_MEMORY' apple/export-functions.sh
           grep -Fq 'GHIDRA_DLL_MEMORY' apple/export-functions.sh
           grep -Fq '[HEARTBEAT]' apple/export-functions.sh
-          echo "Repository scripts and Ghidra controls verified."
+          grep -Fq 'FFMPEG_APPLE' src/native/Makefile
+          grep -Fq 'M2_FFMPEG_LIBS' apple/ios/Config.xcconfig
+
+          mkdir -p build/ghidra build/ffmpeg
+          echo "Repository scripts and build configuration verified."
 
       # =====================================================
       # STEP 1: SET UP TOOLCHAINS
@@ -70,19 +78,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           ARCHIVE="$GITHUB_WORKSPACE/mafia2-ios-build-input.zip"
           INPUT_ROOT="$RUNNER_TEMP/mafia2-ios-build-input"
-          EXPECTED_EXE_SHA256="16c79a3be483e582719e43d7b451e887e89414be81ca7ecfc0536dd8185e6c2f"
 
           if [[ ! -s "$ARCHIVE" ]]; then
-            echo "ERROR: mafia2-ios-build-input.zip is missing or empty."
+            echo "ERROR: mafia2-ios-build-input.zip is missing or empty: $ARCHIVE"
             exit 1
           fi
 
           rm -rf "$INPUT_ROOT"
           mkdir -p "$INPUT_ROOT"
 
-          # Normalize Windows ZIP separators and reject path traversal/symlink entries.
           python3 - "$ARCHIVE" "$INPUT_ROOT" <<'PY'
           import shutil
           import stat
@@ -93,7 +100,13 @@ jobs:
           archive = Path(sys.argv[1])
           root = Path(sys.argv[2]).resolve()
           root.mkdir(parents=True, exist_ok=True)
+
+          print(f"Checking ZIP: {archive}")
           with zipfile.ZipFile(archive) as zf:
+              bad = zf.testzip()
+              if bad:
+                  raise SystemExit(f"ERROR: ZIP CRC check failed at: {bad}")
+
               for item in zf.infolist():
                   name = item.filename.replace("\\", "/")
                   if not name or name in (".", "./"):
@@ -102,22 +115,27 @@ jobs:
                   is_directory = item.is_dir() or name.endswith("/")
                   name = name.rstrip("/")
                   parts = name.split("/")
+
                   if (
                       name.startswith("/")
                       or not parts
                       or any(part in ("", ".", "..") for part in parts)
                       or ":" in parts[0]
                   ):
-                      raise SystemExit(f"Unsafe ZIP entry: {item.filename!r}")
+                      raise SystemExit(f"ERROR: Unsafe ZIP path: {item.filename!r}")
 
-                  # ZIP Unix mode bits: reject symbolic links rather than following them.
                   mode = (item.external_attr >> 16) & 0xFFFF
                   if stat.S_ISLNK(mode):
-                      raise SystemExit(f"Symbolic link in ZIP is not allowed: {item.filename!r}")
+                      raise SystemExit(
+                          f"ERROR: Symbolic links are not allowed in ZIP: {item.filename!r}"
+                      )
 
                   destination = root.joinpath(*parts)
                   if not destination.resolve().is_relative_to(root):
-                      raise SystemExit(f"ZIP entry escapes output folder: {item.filename!r}")
+                      raise SystemExit(
+                          f"ERROR: ZIP entry escapes extraction folder: {item.filename!r}"
+                      )
+
                   if is_directory:
                       destination.mkdir(parents=True, exist_ok=True)
                       continue
@@ -126,7 +144,7 @@ jobs:
                   with zf.open(item) as source, destination.open("wb") as target:
                       shutil.copyfileobj(source, target)
 
-          print("ZIP extracted successfully.")
+          print("ZIP integrity and safe extraction checks passed.")
           PY
 
           GAME_DIR="$INPUT_ROOT/game"
@@ -134,63 +152,75 @@ jobs:
           EXE="$GAME_DIR/pc/mafia2.exe"
 
           if [[ ! -s "$EXE" ]]; then
-            echo "ERROR: game/pc/mafia2.exe is missing or empty."
+            echo "ERROR: Expected game/pc/mafia2.exe is missing or empty."
+            echo "Archive entries matching mafia2.exe:"
+            find "$INPUT_ROOT" -iname 'mafia2.exe' -print || true
             exit 1
           fi
 
           if [[ ! -d "$GAME_DIR/edit" ]]; then
-            echo "ERROR: game/edit directory is missing."
+            echo "ERROR: Expected game/edit directory is missing."
+            find "$INPUT_ROOT" -type d -print | sort
             exit 1
           fi
 
-          for file in \
-            PhysXCore_283.dll \
-            NxCooking_283.dll \
-            APEX_release.dll \
-            APEX_Clothing.dll \
-            APEX_Destructible.dll \
-            APEX_Emitter.dll \
-            APEX_IOFX.dll \
+          required_dlls=(
+            PhysXCore_283.dll
+            NxCooking_283.dll
+            APEX_release.dll
+            APEX_Clothing.dll
+            APEX_Destructible.dll
+            APEX_Emitter.dll
+            APEX_IOFX.dll
             APEX_Particles.dll
-          do
+          )
+
+          for file in "${required_dlls[@]}"; do
             if [[ ! -s "$PHYSX_DIR/$file" ]]; then
-              echo "ERROR: Missing or empty PhysX/APEX DLL: $file"
+              echo "ERROR: Missing or empty PhysX/APEX DLL: $PHYSX_DIR/$file"
+              find "$INPUT_ROOT" -iname "$(basename "$file")" -print || true
               exit 1
             fi
           done
 
           ACTUAL_EXE_SHA256="$(shasum -a 256 "$EXE" | awk '{print $1}')"
-          echo "Executable SHA256: $ACTUAL_EXE_SHA256"
-          if [[ "$ACTUAL_EXE_SHA256" != "$EXPECTED_EXE_SHA256" ]]; then
-            echo "ERROR: mafia2.exe SHA256 does not match the supported GOG Galaxy build."
-            echo "Expected: $EXPECTED_EXE_SHA256"
-            echo "Actual:   $ACTUAL_EXE_SHA256"
+          BUILD_PROFILE="$(awk -v h="$ACTUAL_EXE_SHA256" \
+            '$1 == h && ($2 == "gog" || $2 == "gog-galaxy") && $3 == "supported" { print $2; exit }' \
+            re/builds.txt)"
+
+          echo "mafia2.exe SHA256: $ACTUAL_EXE_SHA256"
+          if [[ -z "$BUILD_PROFILE" ]]; then
+            echo "ERROR: This executable is not a supported DRM-free GOG build."
+            echo "Supported profiles from re/builds.txt:"
+            awk '$2 == "gog" || $2 == "gog-galaxy" { print }' re/builds.txt
             exit 1
           fi
 
-          echo "MAFIA2RE_GAME=$GAME_DIR" >> "$GITHUB_ENV"
-          echo "MAFIA2RE_PHYSX=$PHYSX_DIR" >> "$GITHUB_ENV"
+          {
+            echo "MAFIA2RE_GAME=$GAME_DIR"
+            echo "MAFIA2RE_PHYSX=$PHYSX_DIR"
+            echo "MAFIA2RE_BUILD_PROFILE=$BUILD_PROFILE"
+          } >> "$GITHUB_ENV"
 
-          echo "SUCCESS: Game files verified."
-          echo "Archive size:"
-          du -sh "$ARCHIVE"
-          echo "All 8 PhysX/APEX DLL files found."
+          echo "SUCCESS: Game archive verified; profile=$BUILD_PROFILE."
+          du -sh "$ARCHIVE" "$GAME_DIR" "$PHYSX_DIR"
 
       # =====================================================
       # STEP 3: USE ONE CANONICAL DATA DIRECTORY
-      # IMPORTANT: The native Makefile and Xcode config resolve
-      # dependencies under $HOME.
       # =====================================================
       - name: Set up canonical build data directory
         shell: bash
         run: |
           set -euo pipefail
+
           DATA="$HOME/mafia2-re-data"
           rm -rf "$DATA"
-          mkdir -p "$DATA/tools" "$GITHUB_WORKSPACE/build/ghidra"
+          mkdir -p "$DATA/tools" "$GITHUB_WORKSPACE/build/ghidra" "$GITHUB_WORKSPACE/build/ffmpeg"
 
-          echo "MAFIA2RE_DATA=$DATA" >> "$GITHUB_ENV"
-          echo "GHIDRA_HOME=$DATA/tools/ghidra_12.2_PUBLIC" >> "$GITHUB_ENV"
+          {
+            echo "MAFIA2RE_DATA=$DATA"
+            echo "GHIDRA_HOME=$DATA/tools/ghidra_12.2_PUBLIC"
+          } >> "$GITHUB_ENV"
 
           echo "Canonical build data directory: $DATA"
           echo "HOME: $HOME"
@@ -203,19 +233,24 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           ZIP="$RUNNER_TEMP/ghidra_12.2_PUBLIC_20261016.zip"
           URL="https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.2_build/ghidra_12.2_PUBLIC_20261016.zip"
           EXPECTED_SHA256="2c2cd776db3c1f6a097ba418922378ac3649cadd5e844a6f5f088ae628a7be67"
 
           echo "Downloading Ghidra 12.2..."
-          curl --fail --location --retry 3 --output "$ZIP" "$URL"
+          curl --fail --location --retry 3 --retry-all-errors --output "$ZIP" "$URL"
 
-          echo "Checking Ghidra SHA256..."
+          echo "Verifying Ghidra archive SHA256..."
           echo "$EXPECTED_SHA256  $ZIP" | shasum -a 256 --check
-          echo "Extracting Ghidra..."
-          unzip -q "$ZIP" -d "$MAFIA2RE_DATA/tools"
 
-          test -x "$GHIDRA_HOME/support/analyzeHeadless"
+          unzip -q "$ZIP" -d "$MAFIA2RE_DATA/tools"
+          if [[ ! -x "$GHIDRA_HOME/support/analyzeHeadless" ]]; then
+            echo "ERROR: Ghidra analyzeHeadless was not installed at: $GHIDRA_HOME"
+            find "$MAFIA2RE_DATA/tools" -maxdepth 3 -name analyzeHeadless -print || true
+            exit 1
+          fi
+
           java -version
           echo "Ghidra installation verified."
 
@@ -230,7 +265,12 @@ jobs:
           CPP="$GHIDRA_HOME/Ghidra/Features/Decompiler/src/decompile/cpp"
           NATIVE="$GHIDRA_HOME/Ghidra/Features/Decompiler/os/mac_x86_64"
 
-          echo "Building Ghidra native decompiler..."
+          if [[ ! -d "$CPP" ]]; then
+            echo "ERROR: Ghidra decompiler source directory is missing: $CPP"
+            exit 1
+          fi
+
+          echo "Building Ghidra native decompiler for x86_64..."
           make -C "$CPP" -j2 ghidra_opt \
             ARCH_TYPE="-arch x86_64" \
             OSDIR=mac_x86_64 \
@@ -244,8 +284,8 @@ jobs:
           mkdir -p "$NATIVE"
           install -m 755 "$CPP/ghidra_opt" "$NATIVE/decompile"
           install -m 755 "$CPP/sleigh_opt" "$NATIVE/sleigh"
-          file "$NATIVE/decompile"
-          file "$NATIVE/sleigh"
+
+          file "$NATIVE/decompile" "$NATIVE/sleigh"
           echo "Ghidra native tools ready."
 
       # =====================================================
@@ -255,53 +295,66 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           mkdir -p build
           echo "Building iOS dependencies..."
           echo "MAFIA2RE_DATA=$MAFIA2RE_DATA"
 
-          sh apple/build-deps.sh ios 2>&1 | tee build/build-deps.log
+          if sh apple/build-deps.sh ios 2>&1 | tee build/build-deps.log; then
+            echo "Dependency build command completed."
+          else
+            rc=$?
+            echo "ERROR: apple/build-deps.sh failed with exit code $rc"
+            tail -n 120 build/build-deps.log || true
+            exit "$rc"
+          fi
 
-          echo "Checking the exact SDL2 paths used by the native Makefile..."
-          SDL_INCLUDE="$HOME/mafia2-re-data/ios/include"
+          SDL_INCLUDE="$MAFIA2RE_DATA/ios/include"
           SDL_HEADER="$SDL_INCLUDE/SDL2/SDL.h"
-          SDL_LIBRARY="$HOME/mafia2-re-data/ios/lib/libSDL2.a"
-          echo "SDL include directory: $SDL_INCLUDE"
-          echo "SDL header: $SDL_HEADER"
-          echo "SDL static library: $SDL_LIBRARY"
+          SDL_LIBRARY="$MAFIA2RE_DATA/ios/lib/libSDL2.a"
+          DXVK_DIR="$MAFIA2RE_DATA/ios/dxvk"
+          MVK_LIBRARY="$MAFIA2RE_DATA/src/MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a"
 
-          if [[ ! -s "$SDL_HEADER" ]]; then
-            echo "ERROR: SDL2 header missing at the include path used by the Makefile."
-            echo "SDL2-related files found under $MAFIA2RE_DATA/ios:"
-            find "$MAFIA2RE_DATA/ios" -maxdepth 6 \
-              \( -name 'SDL.h' -o -name 'libSDL2.a' \) -print || true
-            exit 1
-          fi
+          echo "Checking SDL2, DXVK and MoltenVK outputs..."
+          for file in \
+            "$SDL_HEADER" \
+            "$SDL_LIBRARY" \
+            "$DXVK_DIR/src/d3d9/libdxvk_d3d9_static.a" \
+            "$DXVK_DIR/src/dxso/libdxso.a" \
+            "$DXVK_DIR/src/dxvk/libdxvk.a" \
+            "$DXVK_DIR/src/spirv/libspirv.a" \
+            "$DXVK_DIR/src/vulkan/libvkcommon.a" \
+            "$DXVK_DIR/src/wsi/libwsi.a" \
+            "$DXVK_DIR/src/util/libutil.a" \
+            "$DXVK_DIR/subprojects/libdisplay-info/libdisplay-info.a" \
+            "$MVK_LIBRARY"; do
+            if [[ ! -s "$file" ]]; then
+              echo "ERROR: Required iOS dependency is missing or empty: $file"
+              find "$MAFIA2RE_DATA/ios" "$MAFIA2RE_DATA/src/MoltenVK" \
+                -type f \( -name '*.a' -o -name 'SDL.h' \) -print 2>/dev/null | sort || true
+              exit 1
+            fi
+            echo "OK: $file"
+          done
 
-          if [[ ! -s "$SDL_LIBRARY" ]]; then
-            echo "ERROR: SDL2 static library missing: $SDL_LIBRARY"
-            find "$MAFIA2RE_DATA/ios" -maxdepth 6 \
-              -name 'libSDL2.a' -print || true
-            exit 1
-          fi
-
-          echo "SDL2 header and static library are present at the Makefile paths."
-          echo "Apple dependencies prepared."
+          echo "SDL2, DXVK and MoltenVK outputs verified."
 
       # =====================================================
       # STEP 6.5: BUILD FFMPEG FOR IOS BINK VIDEO SUPPORT
+      # Keep the private configure/make/install logs in the artifact.
       # =====================================================
-      - name: Build FFmpeg static libraries for iOS
+      - name: Build and validate FFmpeg static libraries for iOS
         shell: bash
         run: |
           set -euo pipefail
 
           FFMPEG_SOURCE="$MAFIA2RE_DATA/src/ffmpeg"
+          FFMPEG_BUILD="$MAFIA2RE_DATA/src/ffmpeg-build-ios"
           FFMPEG_OUTPUT="$MAFIA2RE_DATA/ios/ffmpeg"
 
-          mkdir -p "$MAFIA2RE_DATA/src" build
-
+          mkdir -p "$MAFIA2RE_DATA/src" build/ffmpeg
           echo "========================================"
-          echo "Preparing FFmpeg release/7.1"
+          echo "Preparing FFmpeg release/7.1 for iOS ARM64"
           echo "========================================"
 
           if [[ ! -x "$FFMPEG_SOURCE/configure" ]]; then
@@ -315,41 +368,81 @@ jobs:
           fi
 
           if [[ ! -x "$FFMPEG_SOURCE/configure" ]]; then
-            echo "ERROR: FFmpeg configure script was not found."
+            echo "ERROR: FFmpeg configure script was not found: $FFMPEG_SOURCE/configure"
             exit 1
           fi
 
           echo "FFmpeg source revision:"
           git -C "$FFMPEG_SOURCE" log -1 --format='%H %cs %s'
 
-          echo "Building FFmpeg for iOS ARM64..."
-          M2_DATA="$MAFIA2RE_DATA" \
-            sh apple/build-ffmpeg.sh ios \
+          set +e
+          M2_DATA="$MAFIA2RE_DATA" sh apple/build-ffmpeg.sh ios \
             2>&1 | tee build/build-ffmpeg.log
+          FFMPEG_BUILD_STATUS=$?
+          set -e
+
+          # apple/build-ffmpeg.sh intentionally redirects configure/make/install output
+          # into its build directory. Copy those files before any validation can fail.
+          for log in configure.log make.log install.log; do
+            if [[ -s "$FFMPEG_BUILD/$log" ]]; then
+              cp "$FFMPEG_BUILD/$log" "build/ffmpeg/$log"
+            fi
+          done
+
+          echo "FFmpeg build directory contents:"
+          find "$FFMPEG_BUILD" -type f -exec ls -lh {} \; 2>/dev/null || true
+
+          if [[ "$FFMPEG_BUILD_STATUS" -ne 0 ]]; then
+            echo "ERROR: apple/build-ffmpeg.sh failed with exit code $FFMPEG_BUILD_STATUS"
+            for log in configure.log make.log install.log; do
+              if [[ -s "build/ffmpeg/$log" ]]; then
+                echo "========== Last 100 lines: $log =========="
+                tail -n 100 "build/ffmpeg/$log" || true
+              fi
+            done
+            exit "$FFMPEG_BUILD_STATUS"
+          fi
 
           echo "========================================"
-          echo "Validating FFmpeg libraries"
+          echo "Validating installed FFmpeg libraries"
           echo "========================================"
 
           for LIB in libavformat.a libavcodec.a libavutil.a; do
             FILE="$FFMPEG_OUTPUT/lib/$LIB"
             if [[ ! -s "$FILE" ]]; then
-              echo "ERROR: Required FFmpeg library is missing: $FILE"
+              echo "ERROR: Required FFmpeg library is missing or empty: $FILE"
+              echo "Installed FFmpeg files:"
+              find "$FFMPEG_OUTPUT" -type f -print 2>/dev/null | sort || true
+              for log in configure.log make.log install.log; do
+                if [[ -s "build/ffmpeg/$log" ]]; then
+                  echo "========== Last 100 lines: $log =========="
+                  tail -n 100 "build/ffmpeg/$log" || true
+                fi
+              done
               exit 1
             fi
-            lipo -verify_arch arm64 "$FILE"
+
+            echo "Inspecting $FILE"
+            file "$FILE"
+            lipo -info "$FILE"
+            if ! lipo -verify_arch arm64 "$FILE"; then
+              echo "ERROR: $FILE does not contain the required arm64 architecture."
+              exit 1
+            fi
             echo "OK: $LIB (arm64)"
           done
 
           for HEADER in \
             libavformat/avformat.h \
             libavcodec/avcodec.h \
-            libavutil/avutil.h
-          do
-            if [[ ! -s "$FFMPEG_OUTPUT/include/$HEADER" ]]; then
-              echo "ERROR: Required FFmpeg header is missing: $FFMPEG_OUTPUT/include/$HEADER"
+            libavutil/avutil.h; do
+            FILE="$FFMPEG_OUTPUT/include/$HEADER"
+            if [[ ! -s "$FILE" ]]; then
+              echo "ERROR: Required FFmpeg header is missing: $FILE"
+              find "$FFMPEG_OUTPUT/include" -type f -print 2>/dev/null | sort || true
               exit 1
             fi
+            echo "OK: $FILE"
           done
 
           echo "SUCCESS: FFmpeg libraries and headers are ready for iOS."
@@ -367,6 +460,7 @@ jobs:
             echo "GHIDRA_EXE_MEMORY=8G"
             echo "GHIDRA_DLL_MEMORY=3G"
           } >> "$GITHUB_ENV"
+
           echo "Ghidra maximum parallel jobs: 1"
           echo "Mafia II EXE memory limit: 8G"
           echo "PhysX/APEX DLL memory limit: 3G"
@@ -378,23 +472,42 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           mkdir -p build/ghidra
           echo "Starting Mafia II analysis and recompilation..."
+          echo "Build profile: $MAFIA2RE_BUILD_PROFILE"
           echo "MAFIA2RE_DATA=$MAFIA2RE_DATA"
           echo "GHIDRA_HOME=$GHIDRA_HOME"
           echo "Expected SDL2 header: $MAFIA2RE_DATA/ios/include/SDL2/SDL.h"
           echo "Expected FFmpeg library: $MAFIA2RE_DATA/ios/ffmpeg/lib/libavcodec.a"
           echo "Start time: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 
-          GHIDRA_HOME="$GHIDRA_HOME" \
-          MAFIA2RE_DATA="$MAFIA2RE_DATA" \
-          sh apple/prepare-game.sh \
-            "$MAFIA2RE_GAME" \
-            "$MAFIA2RE_PHYSX" \
-            ios \
-            2>&1 | tee build/prepare-game.log
+          if GHIDRA_HOME="$GHIDRA_HOME" MAFIA2RE_DATA="$MAFIA2RE_DATA" \
+            sh apple/prepare-game.sh \
+              "$MAFIA2RE_GAME" \
+              "$MAFIA2RE_PHYSX" \
+              ios 2>&1 | tee build/prepare-game.log; then
+            echo "Mafia II analysis and native build command completed."
+          else
+            rc=$?
+            echo "ERROR: apple/prepare-game.sh failed with exit code $rc"
+            echo "Ghidra logs created so far:"
+            find build/ghidra -type f -print -exec tail -n 35 {} \; 2>/dev/null || true
+            echo "Recompiler output inventory:"
+            find re/decomp build/recomp -maxdepth 4 -type f -print 2>/dev/null | head -n 250 || true
+            exit "$rc"
+          fi
 
-          echo "Mafia II recompilation and native library build completed."
+          for file in build/ios/libmafia2core.a build/ios/libmafia2game.a; do
+            if [[ ! -s "$file" ]]; then
+              echo "ERROR: Expected native iOS library was not produced: $file"
+              find build/ios -maxdepth 3 -type f -print 2>/dev/null | sort || true
+              exit 1
+            fi
+            echo "OK: $file"
+            lipo -info "$file"
+          done
+
           echo "Finish time: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 
       # =====================================================
@@ -409,34 +522,51 @@ jobs:
           echo "Building Mafia II iOS application..."
           echo "Start time: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 
-          M2_GAME_EXE="$MAFIA2RE_GAME/pc/mafia2.exe" \
-          sh apple/make-ipa.sh \
-            2>&1 | tee build/make-ipa.log
+          if M2_GAME_EXE="$MAFIA2RE_GAME/pc/mafia2.exe" \
+            sh apple/make-ipa.sh 2>&1 | tee build/make-ipa.log; then
+            echo "Xcode IPA build command completed."
+          else
+            rc=$?
+            echo "ERROR: apple/make-ipa.sh failed with exit code $rc"
+            if [[ -s build/xcode-ipa.log ]]; then
+              echo "========== Last 160 lines of build/xcode-ipa.log =========="
+              tail -n 160 build/xcode-ipa.log || true
+            fi
+            exit "$rc"
+          fi
 
           IPA="$GITHUB_WORKSPACE/build/MafiaII.ipa"
           if [[ ! -s "$IPA" ]]; then
-            echo "ERROR: Expected IPA was not created at $IPA"
+            echo "ERROR: Expected IPA was not created: $IPA"
             echo "IPA files found under build/:"
-            find build -maxdepth 4 -iname '*.ipa' -print || true
+            find build -iname '*.ipa' -print || true
+            if [[ -s build/xcode-ipa.log ]]; then
+              tail -n 160 build/xcode-ipa.log || true
+            fi
             exit 1
           fi
 
           echo "Checking IPA ZIP integrity..."
           unzip -t "$IPA"
+
           python3 - "$IPA" <<'PY'
           import sys
           import zipfile
 
           ipa = sys.argv[1]
           with zipfile.ZipFile(ipa) as zf:
+              bad = zf.testzip()
+              if bad:
+                  raise SystemExit(f"ERROR: Corrupted IPA entry: {bad}")
+
               names = zf.namelist()
               app_info = [
                   name for name in names
-                  if name.startswith("Payload/")
-                  and name.endswith(".app/Info.plist")
+                  if name.startswith("Payload/") and name.endswith(".app/Info.plist")
               ]
               if not app_info:
                   raise SystemExit("ERROR: IPA has no Payload/*.app/Info.plist")
+
               print("IPA contains app bundle metadata:")
               for name in app_info:
                   print("  " + name)
@@ -456,7 +586,8 @@ jobs:
           echo "========================================"
           echo "DIAGNOSTIC FILE INVENTORY"
           echo "========================================"
-          for dir in build re/decomp; do
+
+          for dir in build re/decomp "$HOME/mafia2-re-data/src/ffmpeg-build-ios"; do
             if [[ -d "$dir" ]]; then
               echo "Directory: $dir"
               find "$dir" -type f \
@@ -478,8 +609,10 @@ jobs:
           path: |
             build/MafiaII.ipa
             build/*.log
+            build/ffmpeg/*.log
             build/ghidra/*.log
             build/ghidra/**/*.log
+            build/xcode-ipa.log
             build/recomp.log
             build/recomp_*.log
             re/decomp/*.csv
